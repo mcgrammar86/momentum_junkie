@@ -1,0 +1,9 @@
+data/
+backtest_report.html
+__pycache__/
+*.pyc
+.env
+.venv/
+*.egg-info/
+dist/
+build/
