@@ -12,13 +12,11 @@ import numpy as np
 import pandas as pd
 import quantstats as qs
 
+from src.config import get_active_config
 from src.signals import compute_rebalance_calendar, generate_signals
 from src.optimizer import optimize_weights
 
 logger = logging.getLogger(__name__)
-
-SLIPPAGE_BPS = 10  # 0.10% one-way = 10 basis points
-INITIAL_CAPITAL = 1_000_000
 
 
 def _compute_turnover(
@@ -85,6 +83,80 @@ def _build_weights_matrix(
     return matrix
 
 
+def _apply_stop_loss(
+    weights_matrix: pd.DataFrame,
+    prices: pd.DataFrame,
+    rebalance_dates: list[pd.Timestamp],
+    threshold_pct: float,
+) -> tuple[pd.DataFrame, dict[pd.Timestamp, float]]:
+    """
+    Enforce a per-stock stop loss on a daily weights matrix.
+
+    For each rebalance segment, each held ticker's entry price is the close
+    on the rebalance date. If on any subsequent day within that segment the
+    close drops to <= entry * (1 - threshold_pct), the ticker's weight is
+    zeroed from that day forward until the next rebalance. The vacated
+    weight rolls to cash (0% return) for the remainder of the segment.
+
+    Returns (adjusted_matrix, stop_cost_by_date) where stop_cost_by_date maps
+    the trigger date to the total weight exited on that day (used to apply
+    one-way slippage).
+    """
+    if threshold_pct <= 0 or weights_matrix.empty:
+        return weights_matrix, {}
+
+    adjusted = weights_matrix.copy()
+    stop_costs: dict[pd.Timestamp, float] = {}
+    seg_bounds = list(rebalance_dates) + [adjusted.index[-1] + pd.Timedelta(days=1)]
+
+    triggers = 0
+    for i in range(len(rebalance_dates)):
+        rdate = seg_bounds[i]
+        next_rdate = seg_bounds[i + 1]
+        if rdate not in adjusted.index:
+            continue
+
+        # Segment = strictly after rebalance, strictly before next rebalance.
+        seg_index = adjusted.index[(adjusted.index > rdate) & (adjusted.index < next_rdate)]
+        if len(seg_index) == 0:
+            continue
+
+        held = adjusted.loc[rdate]
+        held = held[held > 0]
+        if held.empty:
+            continue
+
+        tickers = [t for t in held.index if t in prices.columns]
+        if not tickers:
+            continue
+
+        entry_prices = prices.loc[rdate, tickers]
+        seg_prices = prices.loc[seg_index, tickers]
+        drop_ratio = seg_prices.divide(entry_prices, axis=1)
+        breach = drop_ratio <= (1.0 - threshold_pct)
+
+        for ticker in tickers:
+            breach_col = breach[ticker]
+            if not breach_col.any():
+                continue
+            trigger_date = breach_col.idxmax()  # first True
+            exited_weight = float(adjusted.loc[trigger_date, ticker])
+            if exited_weight <= 0:
+                continue
+            # Zero the weight from the trigger day through the end of the segment.
+            trigger_slice = adjusted.index[
+                (adjusted.index >= trigger_date) & (adjusted.index < next_rdate)
+            ]
+            adjusted.loc[trigger_slice, ticker] = 0.0
+            stop_costs[trigger_date] = stop_costs.get(trigger_date, 0.0) + exited_weight
+            triggers += 1
+
+    if triggers:
+        logger.info("Stop loss triggered %d times (threshold=%.1f%%).", triggers, threshold_pct * 100)
+
+    return adjusted, stop_costs
+
+
 def run_backtest(
     prices: pd.DataFrame,
     universe: pd.DataFrame,
@@ -105,6 +177,12 @@ def run_backtest(
     """
     if end_date is None:
         end_date = pd.Timestamp.today().strftime("%Y-%m-%d")
+
+    cfg = get_active_config()
+    slippage_bps = cfg.execution.slippage_bps
+    initial_capital = cfg.execution.initial_capital
+    stop_enabled = cfg.stop_loss.enabled
+    stop_threshold = cfg.stop_loss.threshold_pct
 
     # Generate rebalance calendar
     rebalance_dates = compute_rebalance_calendar(start_date, end_date)
@@ -179,6 +257,12 @@ def run_backtest(
     all_tickers = sorted(set(t for w in weights_history.values() for t in w.index))
     wm = _build_weights_matrix(weights_history, bt_prices.index, all_tickers)
 
+    # Apply per-stock stop loss (no-op if disabled)
+    stop_costs: dict[pd.Timestamp, float] = {}
+    if stop_enabled:
+        active_rebals = [d for d in rebalance_dates if d in wm.index]
+        wm, stop_costs = _apply_stop_loss(wm, bt_prices, active_rebals, stop_threshold)
+
     # Compute daily returns: shifted weights (trade at close, applied next day) * daily returns
     daily_asset_returns = bt_prices[all_tickers].pct_change().fillna(0.0)
     shifted_weights = wm.shift(1).fillna(0.0)
@@ -188,11 +272,16 @@ def run_backtest(
     # Apply slippage on rebalance dates
     for rdate, to in turnover_history.items():
         if rdate in portfolio_returns.index:
-            cost = to * SLIPPAGE_BPS / 10_000
+            cost = to * slippage_bps / 10_000
             portfolio_returns.loc[rdate] -= cost
 
+    # Apply one-way slippage on stop-loss forced exits
+    for tdate, exited_weight in stop_costs.items():
+        if tdate in portfolio_returns.index:
+            portfolio_returns.loc[tdate] -= exited_weight * slippage_bps / 10_000
+
     # Equity curve
-    equity_curve = INITIAL_CAPITAL * (1 + portfolio_returns).cumprod()
+    equity_curve = initial_capital * (1 + portfolio_returns).cumprod()
 
     # SPY benchmark returns
     spy_daily_returns = bt_spy.pct_change().fillna(0.0)
@@ -204,8 +293,9 @@ def run_backtest(
         "end_date": end_date,
         "num_rebalances": len(weights_history),
         "avg_turnover": np.mean(list(turnover_history.values())) if turnover_history else 0,
-        "final_equity": equity_curve.iloc[-1] if len(equity_curve) > 0 else INITIAL_CAPITAL,
-        "total_return": (equity_curve.iloc[-1] / INITIAL_CAPITAL - 1) * 100 if len(equity_curve) > 0 else 0,
+        "final_equity": equity_curve.iloc[-1] if len(equity_curve) > 0 else initial_capital,
+        "total_return": (equity_curve.iloc[-1] / initial_capital - 1) * 100 if len(equity_curve) > 0 else 0,
+        "stop_loss_triggers": len(stop_costs),
     }
 
     logger.info(

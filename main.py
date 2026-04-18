@@ -15,6 +15,7 @@ from pathlib import Path
 import pandas as pd
 import yfinance as yf
 
+from src.config import load_config, set_active_config
 from src.universe import build_universe, load_universe
 from src.data_lake import refresh_prices, load_prices
 from src.backtester import run_backtest, generate_report
@@ -172,6 +173,11 @@ def main() -> None:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__,
     )
+    parser.add_argument(
+        "--config",
+        default=None,
+        help="Path to a YAML config file (default: ./config.yaml if present).",
+    )
     subparsers = parser.add_subparsers(dest="command")
 
     # Backtest command
@@ -194,6 +200,7 @@ def main() -> None:
 
     setup_logging()
     ensure_data_dir()
+    set_active_config(load_config(args.config))
 
     dispatch = {
         "backtest": cmd_backtest,

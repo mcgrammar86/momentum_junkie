@@ -1,0 +1,45 @@
+# Momentum engine runtime configuration.
+# Any value below can be overridden; missing values fall back to built-in defaults.
+# Load a different file with:  python main.py backtest --config path/to/my.yaml
+
+signals:
+  # Momentum lookback window in trading days (~6 months).
+  mom_lookback: 126
+  # Trailing window to skip when computing momentum (avoids short-term reversal).
+  mom_skip: 21
+  # Downside-capture lookback in trading days (~12 months).
+  quality_lookback: 252
+  # Number of names held at each rebalance.
+  top_n: 50
+  # Composite score = mom_weight * z_mom - def_weight * z_downside_capture.
+  mom_weight: 0.6
+  def_weight: 0.4
+
+optimizer:
+  # Per-position weight bounds.
+  min_weight: 0.01
+  max_weight_normal: 0.08     # cap when SPY >= 200-day MA
+  max_weight_highvol: 0.04    # tighter cap when SPY < 200-day MA
+  # SPY moving-average window that decides the regime.
+  spy_ma_window: 200
+  # Ledoit-Wolf covariance estimation window.
+  cov_lookback: 252
+  # L1 penalty on |w_new - w_current|; larger -> lower turnover.
+  lambda_turnover: 0.005
+
+execution:
+  # One-way slippage (bps) charged on turnover at each rebalance.
+  slippage_bps: 10
+  # Starting portfolio value for the backtest equity curve.
+  initial_capital: 1000000
+  # Nth valid trading day of each month used as the rebalance date.
+  rebalance_day: 7
+
+stop_loss:
+  # Per-stock stop loss. Disabled by default to preserve original behaviour.
+  enabled: false
+  # Fractional drawdown from entry price that forces the position to zero
+  # until the next rebalance (e.g. 0.15 = 15%).
+  threshold_pct: 0.15
+  # Tickers that should never be held regardless of the signal score.
+  blocklist: []
