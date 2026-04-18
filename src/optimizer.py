@@ -12,14 +12,9 @@ import numpy as np
 import pandas as pd
 from sklearn.covariance import LedoitWolf
 
-logger = logging.getLogger(__name__)
+from src.config import get_active_config
 
-LAMBDA_TURNOVER = 0.005
-MIN_WEIGHT = 0.01
-MAX_WEIGHT_NORMAL = 0.08
-MAX_WEIGHT_HIGHVOL = 0.04
-SPY_MA_WINDOW = 200
-COV_LOOKBACK = 252
+logger = logging.getLogger(__name__)
 
 
 def _regime_filter(spy_prices: pd.Series, date: pd.Timestamp) -> str:
@@ -28,13 +23,14 @@ def _regime_filter(spy_prices: pd.Series, date: pd.Timestamp) -> str:
 
     Returns 'high_vol' if SPY is below the 200-day MA, else 'normal'.
     """
+    window = get_active_config().optimizer.spy_ma_window
     date_idx = spy_prices.index.get_indexer([date], method="ffill")[0]
 
-    if date_idx < SPY_MA_WINDOW:
+    if date_idx < window:
         logger.debug("Not enough SPY history for regime filter. Defaulting to 'normal'.")
         return "normal"
 
-    spy_ma = spy_prices.iloc[date_idx - SPY_MA_WINDOW : date_idx].mean()
+    spy_ma = spy_prices.iloc[date_idx - window : date_idx].mean()
     spy_current = spy_prices.iloc[date_idx]
 
     regime = "high_vol" if spy_current < spy_ma else "normal"
@@ -59,8 +55,9 @@ def _shrinkage_covariance(
     Returns (cov_matrix, surviving_tickers) — some tickers may be dropped
     if they have NaN in the lookback window.
     """
+    lookback = get_active_config().optimizer.cov_lookback
     date_idx = prices.index.get_indexer([date], method="ffill")[0]
-    start_idx = max(0, date_idx - COV_LOOKBACK)
+    start_idx = max(0, date_idx - lookback)
 
     window = prices.iloc[start_idx : date_idx + 1][tickers]
 
@@ -94,6 +91,7 @@ def _shrinkage_covariance(
 def _solve_minvol(
     cov_matrix: np.ndarray,
     n: int,
+    min_weight: float,
     max_weight: float,
     current_weights: np.ndarray | None,
     turnover_lambda: float,
@@ -102,7 +100,7 @@ def _solve_minvol(
     Solve the minimum-variance optimization problem using cvxpy.
 
     Minimize: w^T Sigma w + lambda * ||w - w_current||_1
-    Subject to: sum(w) = 1, MIN_WEIGHT <= w <= max_weight
+    Subject to: sum(w) = 1, min_weight <= w <= max_weight
     """
     w = cp.Variable(n)
     risk = cp.quad_form(w, cp.psd_wrap(cov_matrix))
@@ -116,7 +114,7 @@ def _solve_minvol(
 
     constraints = [
         cp.sum(w) == 1.0,
-        w >= MIN_WEIGHT,
+        w >= min_weight,
         w <= max_weight,
     ]
 
@@ -135,7 +133,7 @@ def _solve_minvol(
     if prob.status in ("optimal", "optimal_inaccurate"):
         weights = w.value
         # Clip to bounds (solver may slightly violate due to tolerance)
-        weights = np.clip(weights, MIN_WEIGHT, max_weight)
+        weights = np.clip(weights, min_weight, max_weight)
         # Re-normalize to sum to 1
         weights /= weights.sum()
         return weights
@@ -148,13 +146,17 @@ def _fallback_solve(
     cov_matrix: np.ndarray,
     n: int,
     current_weights: np.ndarray | None,
+    base_lambda: float,
+    base_min_weight: float,
+    base_max_weight: float,
 ) -> np.ndarray | None:
     """
-    Relaxed fallback: reduce turnover penalty, widen bounds, try SCS.
+    Relaxed fallback: halve the turnover penalty and widen the weight band
+    around the configured bounds, then try SCS.
     """
-    relaxed_lambda = LAMBDA_TURNOVER * 0.5
-    relaxed_min = 0.005
-    relaxed_max = 0.10
+    relaxed_lambda = base_lambda * 0.5
+    relaxed_min = max(1e-4, base_min_weight * 0.5)
+    relaxed_max = min(1.0, base_max_weight * 1.25)
 
     w = cp.Variable(n)
     risk = cp.quad_form(w, cp.psd_wrap(cov_matrix))
@@ -219,14 +221,17 @@ def optimize_weights(
     if len(tickers) == 0:
         return pd.Series(dtype=float)
 
+    opt_cfg = get_active_config().optimizer
+
     # Determine regime and max position size
     regime = _regime_filter(spy_prices, date)
-    max_weight = MAX_WEIGHT_HIGHVOL if regime == "high_vol" else MAX_WEIGHT_NORMAL
+    max_weight = opt_cfg.max_weight_highvol if regime == "high_vol" else opt_cfg.max_weight_normal
+    min_weight = opt_cfg.min_weight
 
     # Check feasibility: n * min_weight <= 1 and n * max_weight >= 1
     n = len(tickers)
-    if n * MIN_WEIGHT > 1.0:
-        logger.warning("Too many tickers (%d) for min_weight=%.2f. Using equal weight.", n, MIN_WEIGHT)
+    if n * min_weight > 1.0:
+        logger.warning("Too many tickers (%d) for min_weight=%.2f. Using equal weight.", n, min_weight)
         return _equal_weight(tickers)
 
     if n * max_weight < 1.0:
@@ -258,11 +263,15 @@ def optimize_weights(
             cw = cw / cw_sum
 
     # Primary solve
-    weights = _solve_minvol(cov_matrix, n, max_weight, cw, LAMBDA_TURNOVER)
+    weights = _solve_minvol(
+        cov_matrix, n, min_weight, max_weight, cw, opt_cfg.lambda_turnover
+    )
 
     if weights is None:
         logger.warning("Primary solver failed on %s. Trying fallback.", date.strftime("%Y-%m-%d"))
-        weights = _fallback_solve(cov_matrix, n, cw)
+        weights = _fallback_solve(
+            cov_matrix, n, cw, opt_cfg.lambda_turnover, min_weight, max_weight
+        )
 
     if weights is None:
         logger.error("All solvers failed on %s. Using equal weight.", date.strftime("%Y-%m-%d"))

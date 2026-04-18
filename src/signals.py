@@ -10,16 +10,10 @@ import logging
 import numpy as np
 import pandas as pd
 
+from src.config import get_active_config
 from src.data_lake import filter_eligible_tickers
 
 logger = logging.getLogger(__name__)
-
-MOM_LOOKBACK = 126    # ~6 months of trading days
-MOM_SKIP = 21         # ~1 month skip (avoid short-term mean reversion)
-QUALITY_LOOKBACK = 252  # 12 months
-TOP_N = 50
-MOM_WEIGHT = 0.6
-DEF_WEIGHT = 0.4
 
 
 def compute_rebalance_calendar(
@@ -27,24 +21,26 @@ def compute_rebalance_calendar(
     end_date: str,
 ) -> list[pd.Timestamp]:
     """
-    Generate rebalance dates: the 7th valid trading day of each month.
-
-    Parameters:
-        start_date: calendar start (inclusive)
-        end_date: calendar end (inclusive)
-
-    Returns:
-        Sorted list of rebalance Timestamps.
+    Generate rebalance dates: the Nth valid trading day of each month,
+    where N is taken from config.execution.rebalance_day.
     """
+    day_of_month = get_active_config().execution.rebalance_day
+
     trading_days = pd.bdate_range(start_date, end_date)
     grouped = trading_days.to_series().groupby([trading_days.year, trading_days.month])
 
     rebalance_dates = []
     for (year, month), group in grouped:
-        if len(group) >= 7:
-            rebalance_dates.append(group.iloc[6])  # 0-indexed: 7th day = index 6
+        if len(group) >= day_of_month:
+            rebalance_dates.append(group.iloc[day_of_month - 1])
 
-    logger.info("Generated %d rebalance dates from %s to %s.", len(rebalance_dates), start_date, end_date)
+    logger.info(
+        "Generated %d rebalance dates from %s to %s (day %d of month).",
+        len(rebalance_dates),
+        start_date,
+        end_date,
+        day_of_month,
+    )
     return rebalance_dates
 
 
@@ -58,12 +54,13 @@ def _momentum_return(
 
     The skip avoids short-term mean reversion effects.
     """
+    cfg = get_active_config().signals
     date_idx = prices.index.get_indexer([date], method="ffill")[0]
 
-    # End of momentum window: skip most recent MOM_SKIP days
-    end_idx = date_idx - MOM_SKIP
-    # Start of momentum window: MOM_LOOKBACK days before end
-    start_idx = end_idx - MOM_LOOKBACK
+    # End of momentum window: skip most recent mom_skip days
+    end_idx = date_idx - cfg.mom_skip
+    # Start of momentum window: mom_lookback days before end
+    start_idx = end_idx - cfg.mom_lookback
 
     if start_idx < 0 or end_idx < 0:
         return pd.Series(dtype=float)
@@ -91,8 +88,9 @@ def _downside_capture_ratio(
     DCR = mean(stock_return on SPY down days) / mean(SPY_return on SPY down days)
     A ratio < 1 means the stock is defensive (falls less than SPY on down days).
     """
+    cfg = get_active_config().signals
     date_idx = prices.index.get_indexer([date], method="ffill")[0]
-    start_idx = date_idx - QUALITY_LOOKBACK
+    start_idx = date_idx - cfg.quality_lookback
 
     if start_idx < 0:
         return pd.Series(dtype=float)
@@ -146,7 +144,8 @@ def _composite_score(z_mom: pd.Series, z_def: pd.Series) -> pd.Series:
     Blend momentum and defense z-scores.
     Subtract defense because lower downside capture is better.
     """
-    return MOM_WEIGHT * z_mom - DEF_WEIGHT * z_def
+    cfg = get_active_config().signals
+    return cfg.mom_weight * z_mom - cfg.def_weight * z_def
 
 
 def generate_signals(
@@ -162,15 +161,26 @@ def generate_signals(
     ['ticker', 'mom_return', 'z_mom', 'downside_capture', 'z_def', 'composite']
     Sorted by composite descending, limited to top TOP_N rows.
     """
+    cfg = get_active_config()
+    top_n = cfg.signals.top_n
+    blocklist = set(cfg.stop_loss.blocklist)
+
     # Filter eligible tickers (active in universe + no NaN in lookback)
     eligible = filter_eligible_tickers(prices, universe, rebalance_date)
 
-    if len(eligible) < TOP_N:
+    if blocklist:
+        before = len(eligible)
+        eligible = [t for t in eligible if t not in blocklist]
+        dropped = before - len(eligible)
+        if dropped:
+            logger.info("Blocklist removed %d tickers from eligible set.", dropped)
+
+    if len(eligible) < top_n:
         logger.warning(
             "Only %d eligible tickers on %s (need %d). Using all available.",
             len(eligible),
             rebalance_date.strftime("%Y-%m-%d"),
-            TOP_N,
+            top_n,
         )
 
     if len(eligible) == 0:
@@ -210,7 +220,7 @@ def generate_signals(
     })
 
     # Select top N
-    result = result.sort_values("composite", ascending=False).head(TOP_N).reset_index(drop=True)
+    result = result.sort_values("composite", ascending=False).head(top_n).reset_index(drop=True)
 
     logger.info(
         "Signals for %s: %d eligible, %d scored, top %d selected. Best: %s (%.3f), Worst: %s (%.3f).",
